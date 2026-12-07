@@ -74,6 +74,20 @@ def resolve_session_secure(request=None, conf=None):
 	return SESSION_SECURE_DEFAULT
 
 
+def resolve_session_cookie_flags(request=None, conf=None):
+	"""session cookie 的 (secure, samesite) 组合：全模块唯一实现（BUG-431 / D-01）。
+
+	浏览器规范（RFC6265bis）：SameSite=None 必须同时带 Secure，否则 Chromium
+	直接丢弃该 cookie（真浏览器实测：secure=False + SameSite=None → 无 cookie 落库）。
+	因此 samesite 由 secure 派生，不再单独硬编码：
+	  secure is False -> samesite='Lax'（http 站点可用跨页导航保留登录态）
+	  secure is True  -> samesite='None'（跨站/反代场景保持原有行为）
+	调用点禁止另写判断，一律取本函数结果（构造点与 save_cookie 同源）。
+	"""
+	secure = resolve_session_secure(request, conf)
+	return secure, ('None' if secure else 'Lax')
+
+
 class _PerRequestSecureCookieStorage:
 	"""把 session cookie 的 secure 从构造期固化改为按请求解析（BUG-431）。
 
@@ -87,6 +101,11 @@ class _PerRequestSecureCookieStorage:
 	def resolve_secure(self, request=None):
 		return resolve_session_secure(request, getattr(self, 'session_conf', None))
 
+	def resolve_flags(self, request=None):
+		"""returns (secure, samesite) —— 唯一取值入口，见 resolve_session_cookie_flags。"""
+		return resolve_session_cookie_flags(
+			request, getattr(self, 'session_conf', None))
+
 	async def save_session(self, request, response, session):
 		token = _CURRENT_SESSION_REQUEST.set(request)
 		try:
@@ -97,7 +116,10 @@ class _PerRequestSecureCookieStorage:
 	def save_cookie(self, response, cookie_data, *, max_age=None):
 		saved_params = self._cookie_params
 		params = dict(saved_params)
-		params['secure'] = self.resolve_secure(_CURRENT_SESSION_REQUEST.get())
+		# secure 与 samesite 必须成对取值：secure=False 时 samesite 只能是 Lax，
+		# 否则 SameSite=None + 无 Secure 会被浏览器整体丢弃（D-01）。
+		params['secure'], params['samesite'] = self.resolve_flags(
+			_CURRENT_SESSION_REQUEST.get())
 		self._cookie_params = params
 		try:
 			return super().save_cookie(response, cookie_data, max_age=max_age)
@@ -202,6 +224,10 @@ class AuthAPI:
 		"""两处 session storage 设置点的同源取值入口（BUG-431 / CR-008 §A-2）。"""
 		return resolve_session_secure(request, self.conf)
 
+	def _session_cookie_flags(self, request=None):
+		"""两处设置点的 (secure, samesite) 同源取值入口（BUG-431 / D-01）。"""
+		return resolve_session_cookie_flags(request, self.conf)
+
 	async def checkUserPermission(self, request, user, path):
 		# print('************* checkUserPermission() use default one ****************')
 		return True
@@ -222,9 +248,10 @@ class AuthAPI:
 		b = str(self.conf.website.port).encode('utf-8')
 		cnt = 32 - len(b)
 		secret = b + b'iqwertyuiopasdfghjklzxcvbnm12345'[:cnt]
+		secure, samesite = self._session_cookie_flags()
 		storage = SecureEncryptedCookieStorage(secret,
-			secure=self._session_secure(),	# BUG-431：config/scheme 驱动，见 resolve_session_secure
-			samesite='None',	  # <--- 核心：跨域必须为 None
+			secure=secure,		# BUG-431：config/scheme 驱动，见 resolve_session_secure
+			samesite=samesite,	# BUG-431/D-01：由 secure 派生，False 时必为 Lax
 			httponly=True,		# 安全建议：防止 XSS 攻击
 			max_age=24*60*60  
 		)
@@ -233,8 +260,8 @@ class AuthAPI:
 			# redis = await aioredis.from_url("redis://127.0.0.1:6379")
 			redisdb = await redis.Redis.from_url(url)
 			storage = MyRedisStorage(redisdb,
-				secure=self._session_secure(),	# BUG-431：config/scheme 驱动，见 resolve_session_secure
-				samesite='None',	  # <--- 核心：跨域必须为 None
+				secure=secure,		# BUG-431：config/scheme 驱动，见 resolve_session_secure
+				samesite=samesite,	# BUG-431/D-01：由 secure 派生，False 时必为 Lax
 				httponly=True,		# 安全建议：防止 XSS 攻击
 				max_age=24*60*60  
 			)
