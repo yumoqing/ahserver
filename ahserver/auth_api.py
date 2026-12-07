@@ -10,6 +10,7 @@ import aiohttp_session
 import redis.asyncio as redis
 import base64
 import binascii
+import contextvars
 
 from aiohttp_session import get_session, session_middleware, Session
 from aiohttp_session.cookie_storage import EncryptedCookieStorage
@@ -19,6 +20,95 @@ from appPublic.jsonConfig import getConfig
 from appPublic.dictObject import DictObject
 from appPublic.rsawrap import RSA
 from appPublic.log import info, debug, warning, error, critical, exception
+
+# ---- 会话 Cookie 的 secure 取值（BUG-431 / CR-008 §A-2）----
+# 优先级（pm 定死，不得自选）：
+#   ① config.website.session_secure（显式 bool）优先；
+#   ② 未配置：request.scheme == 'https'，反代场景以 X-Forwarded-Proto 首值为准；
+#   ③ 无法判定（无 request / 异常）→ 回退 True（默认安全，禁止默认 False）。
+SESSION_SECURE_DEFAULT = True
+SESSION_SECURE_CONF_KEY = 'session_secure'
+X_FORWARDED_PROTO = 'X-Forwarded-Proto'
+_CURRENT_SESSION_REQUEST = contextvars.ContextVar(
+	'ahserver_session_request', default=None)
+
+
+def _conf_session_secure(conf):
+	"""读 config.website.session_secure；未配置或类型不可判定时返回 None。"""
+	try:
+		v = getattr(getattr(conf, 'website', None), SESSION_SECURE_CONF_KEY)
+	except Exception:
+		return None
+	if v is None:
+		return None
+	if isinstance(v, bool):
+		return v
+	if isinstance(v, str):
+		s = v.strip().lower()
+		if s in ('1', 'true', 'yes', 'on'):
+			return True
+		if s in ('0', 'false', 'no', 'off'):
+			return False
+		return None
+	return bool(v)
+
+
+def resolve_session_secure(request=None, conf=None):
+	"""session cookie 的 secure 取值：全模块唯一实现，两处设置点同源。"""
+	explicit = _conf_session_secure(conf)
+	if explicit is not None:
+		return explicit
+	if request is not None:
+		try:
+			xfp = request.headers.get(X_FORWARDED_PROTO)
+		except Exception:
+			xfp = None
+		if xfp:
+			proto = str(xfp).split(',')[0].strip().lower()
+			if proto in ('http', 'https'):
+				return proto == 'https'
+		try:
+			return request.scheme == 'https'
+		except Exception:
+			return SESSION_SECURE_DEFAULT
+	return SESSION_SECURE_DEFAULT
+
+
+class _PerRequestSecureCookieStorage:
+	"""把 session cookie 的 secure 从构造期固化改为按请求解析（BUG-431）。
+
+	构造时传入的 secure 只是“无请求可判定”时的兜底值；真正写 cookie 时用
+	save_session 登记的 request 重新取值（ctxvar，不跨请求串味）。
+	save_cookie 是同步函数（内部无 await），临时替换 _cookie_params 不会与并发
+	请求交错。其余 cookie 属性（httponly/samesite/path/domain）原样透传。
+	"""
+	session_conf = None
+
+	def resolve_secure(self, request=None):
+		return resolve_session_secure(request, getattr(self, 'session_conf', None))
+
+	async def save_session(self, request, response, session):
+		token = _CURRENT_SESSION_REQUEST.set(request)
+		try:
+			return await super().save_session(request, response, session)
+		finally:
+			_CURRENT_SESSION_REQUEST.reset(token)
+
+	def save_cookie(self, response, cookie_data, *, max_age=None):
+		saved_params = self._cookie_params
+		params = dict(saved_params)
+		params['secure'] = self.resolve_secure(_CURRENT_SESSION_REQUEST.get())
+		self._cookie_params = params
+		try:
+			return super().save_cookie(response, cookie_data, max_age=max_age)
+		finally:
+			self._cookie_params = saved_params
+
+
+class SecureEncryptedCookieStorage(_PerRequestSecureCookieStorage,
+								   EncryptedCookieStorage):
+	pass
+
 
 class CustomTktAuth(auth.SessionTktAuthentication):
 	async def get_ticket(self, request):
@@ -66,7 +156,7 @@ async def user_login(request, userid, username='', userorgid=''):
 async def user_logout(request):
 	await auth.forget(request)
 
-class MyRedisStorage(RedisStorage):
+class MyRedisStorage(_PerRequestSecureCookieStorage, RedisStorage):
 	def key_gen(self, request):
 		key = request.headers.get('client_uuid')
 		if not key:
@@ -79,29 +169,38 @@ class MyRedisStorage(RedisStorage):
 		return key
 		
 	async def save_session(self, request: web.Request, 
-				response: web.StreamResponse, 
-				session: Session) -> None:
-		key = session.identity
-		if key is None:
-			key = self.key_gen(request)
-			self.save_cookie(response, key, max_age=session.max_age)
-		else:
-			if session.empty:
-				self.save_cookie(response, "", max_age=session.max_age)
-			else:
-				key = str(key)
+					response: web.StreamResponse, 
+					session: Session) -> None:
+		# BUG-431：登记本次请求，供 save_cookie 按请求解析 secure
+		token = _CURRENT_SESSION_REQUEST.set(request)
+		try:
+			key = session.identity
+			if key is None:
+				key = self.key_gen(request)
 				self.save_cookie(response, key, max_age=session.max_age)
+			else:
+				if session.empty:
+					self.save_cookie(response, "", max_age=session.max_age)
+				else:
+					key = str(key)
+					self.save_cookie(response, key, max_age=session.max_age)
 
-		data_str = self._encoder(self._get_session_data(session))
-		await self._redis.set(
-			self.cookie_name + "_" + key,
-			data_str,
-			ex=session.max_age,
-		)
+			data_str = self._encoder(self._get_session_data(session))
+			await self._redis.set(
+				self.cookie_name + "_" + key,
+				data_str,
+				ex=session.max_age,
+			)
+		finally:
+			_CURRENT_SESSION_REQUEST.reset(token)
 
 class AuthAPI:
 	def __init__(self):
 		self.conf = getConfig()
+
+	def _session_secure(self, request=None):
+		"""两处 session storage 设置点的同源取值入口（BUG-431 / CR-008 §A-2）。"""
+		return resolve_session_secure(request, self.conf)
 
 	async def checkUserPermission(self, request, user, path):
 		# print('************* checkUserPermission() use default one ****************')
@@ -123,8 +222,8 @@ class AuthAPI:
 		b = str(self.conf.website.port).encode('utf-8')
 		cnt = 32 - len(b)
 		secret = b + b'iqwertyuiopasdfghjklzxcvbnm12345'[:cnt]
-		storage = EncryptedCookieStorage(secret,
-			secure=True,		  # <--- 核心：生产环境 HTTPS 必须为 True
+		storage = SecureEncryptedCookieStorage(secret,
+			secure=self._session_secure(),	# BUG-431：config/scheme 驱动，见 resolve_session_secure
 			samesite='None',	  # <--- 核心：跨域必须为 None
 			httponly=True,		# 安全建议：防止 XSS 攻击
 			max_age=24*60*60  
@@ -134,11 +233,13 @@ class AuthAPI:
 			# redis = await aioredis.from_url("redis://127.0.0.1:6379")
 			redisdb = await redis.Redis.from_url(url)
 			storage = MyRedisStorage(redisdb,
-				secure=True,		  # <--- 核心：生产环境 HTTPS 必须为 True
+				secure=self._session_secure(),	# BUG-431：config/scheme 驱动，见 resolve_session_secure
 				samesite='None',	  # <--- 核心：跨域必须为 None
 				httponly=True,		# 安全建议：防止 XSS 攻击
 				max_age=24*60*60  
 			)
+		# 两处设置点同源：storage 持有 conf，写 cookie 时按请求解析 secure
+		storage.session_conf = self.conf
 		aiohttp_session.setup(app, storage)
 
 		# Create an auth ticket mechanism that expires after 1 minute (60
