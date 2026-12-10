@@ -194,7 +194,14 @@ class ProcessorResource(StaticResource,Url2File):
 		"""
 		self._scheme = request.scheme
 
-		self._scheme = request.headers.get('X-Forwarded-Scheme',request.scheme)
+		# 反代场景的 scheme 取值优先级：X-Forwarded-Proto（多值取首值）
+		#   > X-Forwarded-Scheme（历史/兼容）> request.scheme
+		# nginx 侧只发 X-Forwarded-Proto，故不得用它被 X-Forwarded-Scheme 覆盖（BUG-018 防复发）
+		for _hdr in ('X-Forwarded-Proto', 'X-Forwarded-Scheme'):
+			_val = request.headers.get(_hdr)
+			if _val:
+				self._scheme = _val.split(',')[0].strip() or self._scheme
+				break
 		k = request.host.split(':')
 		host = k[0]
 		port = 80
