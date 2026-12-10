@@ -263,7 +263,8 @@ To be list here
 when ahserver running behind the nginx, nginx should be forward following header to ahserver
 
 * X-Forwarded-For: client real ip
-* X-Forwarded-Scheme: scheme in client browser
+* X-Forwarded-Proto: scheme in client browser (priority; first value wins if multiple)
+* X-Forwarded-Scheme: scheme in client browser (legacy compatible; used only when X-Forwarded-Proto absent)
 * X-Forwarded-Host: host in client browser
 * X-Forwarded-Url: url in client browser
 * X-Forwarded-Prepath: subfolder name if if ahserver is behind nginx and use subfolder proxy.

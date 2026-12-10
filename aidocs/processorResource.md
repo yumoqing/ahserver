@@ -199,7 +199,8 @@ fname = resource.abspath(request, "/js/app.js")
 #### `parse_request(request: Request)`
 解析真实客户端请求的协议、主机、端口和前置路径，考虑反向代理头：
 
-- `X-Forwarded-Scheme`
+- `X-Forwarded-Proto`（优先；多值取首值）
+- `X-Forwarded-Scheme`（兼容；仅当 X-Forwarded-Proto 缺失时使用）
 - `X-Forwarded-Host`
 - `X-Forwarded-Port`
 - `X-Forwarded-Prepath`
