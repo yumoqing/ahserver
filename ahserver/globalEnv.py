@@ -457,7 +457,7 @@ def i18n(request, *args, **kw):
 		with codecs.open(fp, 'r', 'utf-8') as f:
 			return f.read()
 	except Exception as e:
-		exception(f'{params_kw=}, {e}')
+		exception(f'{e}')
 		return {}
 
 def set_builtins():

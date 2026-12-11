@@ -44,7 +44,6 @@ async def path_download(request, params_kw, *params, **kw):
 	if path is None:
 		if not params:
 			raise Exception(f'not path found')
-		debug(f'{params=}')
 		path = '/'.join(params)
 
 	download = False
