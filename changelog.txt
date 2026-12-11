@@ -1,3 +1,46 @@
+v1.2.1  2026-12-11
+
+修复
+- processorResource.parse_request：scheme 取值优先级改为 X-Forwarded-Proto（多值取首值）>
+  X-Forwarded-Scheme（历史兼容）> request.scheme。
+  背景：nginx 默认只发 X-Forwarded-Proto，旧代码只认 X-Forwarded-Scheme，反代 https 站点的
+  _preurl/entire_url 会渲染成 http://，前端混合内容被拦、整页白屏（BUG-018）。本版为防复发修复。
+- 唯一行为变化：双头同时存在且值冲突时 X-Forwarded-Proto 胜；现网 nginx 的 X-Forwarded-Scheme
+  均为 $scheme，无翻转风险。
+
+测试
+- tests/test_preurl_scheme.py 新增 6 例：XFP https/http、仅 XFS https/http、双头冲突取 XFP、
+  双头皆无回落 request.scheme。
+
+文档
+- setup.cfg 版本 1.2.0 → 1.2.1。
+- README.md、aidocs/processorResource.md：反代头清单补 X-Forwarded-Proto（优先）并标注
+  X-Forwarded-Scheme 为兼容。
+
+提交
+- a6d5d7e fix(processorResource): scheme 取值兼容 X-Forwarded-Proto（防 BUG-018 复发）
+- 5c35d40 chore(release): 版本对齐 1.2.1 + 文档 X-Forwarded-Proto 口径同步
+
+--------------------------------------------------------------------
+以下为 1.2.0 及更早的既有能力补录（changelog 自 v1.2.1 起维护，历史未逐版记录）：
+
+新增
+- 配置与 i18n 热加载：改 config/i18n 文件免重启生效；多进程（reuse_port）通过信号文件广播，
+  对外提供 GET /__hot_reload__ 触发端点
+- 静态资源快速通道：按扩展名直出（内置表 + config.website.static_exts 可扩展）；
+  /idfile/ 及其他 config.website 虚拟前缀跳过快通道
+- 流式响应：不被反向代理缓冲，客户端断连不再刷异常栈，可选心跳
+- DSPY 全局环境提供 getID/uuid、webpath_to_base64（webpath → base64 data URI）、base64 模块
+- 无后缀 URL 自动匹配处理器扩展名（myTE 无后缀模板名同样回退）
+
+变更
+- 口令加解密由 RC4 改为 AES；None 直接返回空串，显式空串必须真加密（防空口令与库内空值
+  匹配造成越权登录）；旧 RC4 密文不再可解，历史用户口令需重置
+- session cookie 的 secure 由配置/scheme 决定，samesite 由 secure 派生
+- 非法路径统一抛 InvalidPathError（HTTPNotFound），不再抛裸 Exception
+- 多域名部署 BASEURL 取值修正（配置优先 + 自动兜底）
+- StreamResponse 期间 ticket 续期修复，避免用户操作中被踢出
+- isHtml() 改为只读前 512 字节
+
 2023-06-12
 modify auth_api.py to with only needAuth(), checkUserPermission(user, path) method
-
