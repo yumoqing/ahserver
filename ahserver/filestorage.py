@@ -219,10 +219,34 @@ async def downloadfile2url(request, url, headers=None, params=None, data={}, met
 		return f'{baseurl}/idfile{quote(webpath)}'
 	return f'/idfile{quote(webpath)}'
 
+from contextvars import ContextVar
+
+# 每请求 base url 信息（按 asyncio task / 线程隔离）。BUG-HRS-074：
+# 原实现把最近一次请求的 preurl 写进 os.environ['_LAST_BASEURL']（进程级共享），
+# 并发请求互相踩；现由 processorResource.parse_request 写入本 ContextVar。
+_REQUEST_BASE = ContextVar('ahserver_request_base', default=None)
+
+
+def get_request_base():
+	"""当前请求上下文的 base 信息 dict（无上下文返回 None）。"""
+	return _REQUEST_BASE.get()
+
+
+def set_request_base(base):
+	"""写入当前请求上下文的 base 信息 dict（仅本 task 可见）。"""
+	return _REQUEST_BASE.set(base)
+
+
 def get_baseurl():
-	# 优先级：BASEURL（显式配置，多域名部署用） > _LAST_BASEURL（自动推导，单域名场景）
-	baseurl = os.environ.get('BASEURL') or os.environ.get('_LAST_BASEURL')
-	return baseurl
+	# 优先级：BASEURL（显式配置，多域名部署用） > 本请求 ContextVar（按 task 隔离）
+	#         > _LAST_BASEURL（历史兜底：仅外部显式设置时有值；parse_request 不再写）
+	baseurl = os.environ.get('BASEURL')
+	if baseurl:
+		return baseurl
+	base = _REQUEST_BASE.get()
+	if base:
+		return base.get('preurl')
+	return os.environ.get('_LAST_BASEURL')
 
 def webpath_to_base64(webpath):
 	"""将 webpath 转为 base64 data URI，供 kimi 等多模态 uapi 使用"""

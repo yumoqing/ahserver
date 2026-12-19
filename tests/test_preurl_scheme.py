@@ -13,19 +13,25 @@ from ahserver.processorResource import ProcessorResource
 
 
 class _Req:
-	"""最小 request 替身：只提供 parse_request 用到的 scheme/headers/host/下标赋值。"""
+	"""最小 request 替身：只提供 parse_request 用到的 scheme/headers/host/下标存取。"""
 
-	def __init__(self, scheme='http', headers=None, host='example.com'):
+	def __init__(self, scheme='http', headers=None, host='example.com', path='/'):
 		self.scheme = scheme
 		self.headers = headers or {}
 		self.host = host
+		self.path = path
 		self.base_url = None
+		self._state = {}
 
 	def __setitem__(self, key, value):
+		# BUG-HRS-074：parse_request 按请求存 base（base_url / ah_base），
+		# 替身按 aiohttp Request 语义支持任意键（原实现只放行 base_url）
+		self._state[key] = value
 		if key == 'base_url':
 			self.base_url = value
-		else:
-			raise KeyError(key)
+
+	def __getitem__(self, key):
+		return self._state[key]
 
 
 def _parse(scheme='http', headers=None):

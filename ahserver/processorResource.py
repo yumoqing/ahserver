@@ -54,7 +54,7 @@ from .functionProcessor import FunctionProcessor
 from .proxyProcessor import ProxyProcessor
 from .serverenv import ServerEnv
 from .url2file import Url2File
-from .filestorage import FileStorage, file_realpath
+from .filestorage import FileStorage, file_realpath, get_request_base, set_request_base
 from .restful import DBCrud
 from .filedownload import file_download, path_decode
 from .utils import unicode_escape
@@ -77,6 +77,45 @@ class InvalidPathError(HTTPNotFound):
 	def __init__(self, url=None):
 		text = 'no such resource: %s' % (str(url),) if url else 'no such resource'
 		super().__init__(text=text)
+
+def _compute_request_base(request):
+	"""从本请求头/scheme 计算 base url 信息（纯函数，不读写任何共享态）。
+
+	反代场景的 scheme 取值优先级：X-Forwarded-Proto（多值取首值）
+	  > X-Forwarded-Scheme（历史/兼容）> request.scheme
+	nginx 侧只发 X-Forwarded-Proto，故不得用它被 X-Forwarded-Scheme 覆盖（BUG-018 防复发）
+	"""
+	scheme = request.scheme
+	for _hdr in ('X-Forwarded-Proto', 'X-Forwarded-Scheme'):
+		_val = request.headers.get(_hdr)
+		if _val:
+			scheme = _val.split(',')[0].strip() or scheme
+			break
+	k = request.host.split(':')
+	host = k[0]
+	port = 80
+	if len(k) == 2:
+		port = int(k[1])
+	elif scheme.lower() == 'https':
+		port = 443
+	host = request.headers.get('X-Forwarded-Host', host)
+	port = int(request.headers.get('X-Forwarded-Port', port))
+	prepath = request.headers.get('X-Forwarded-Prepath', '')
+	if prepath != '':
+		prepath = '/' + prepath
+	portp = f':{port}'
+	if port in [ 80, 443 ]:
+		portp = ''
+	preurl = f'{scheme}://{host}{portp}{prepath}'
+	return {
+		'scheme': scheme,
+		'host': host,
+		'port': port,
+		'prepath': prepath,
+		'preurl': preurl,
+	}
+
+_EMPTY_BASE = {'scheme': '', 'host': '', 'port': 0, 'prepath': '', 'preurl': ''}
 
 def getHeaderLang(request):
 	al = request.headers.get('Accept-Language')
@@ -129,7 +168,7 @@ class ProcessorResource(StaticResource,Url2File):
 	
 	def abspath(self, request, path:str):
 		url =  self.entireUrl(request, path)
-		path = self.url2path(url)
+		path = self.url2path(url, request)
 		fname = self.url2file(path)
 		return fname
 
@@ -188,43 +227,59 @@ class ProcessorResource(StaticResource,Url2File):
 
 	def parse_request(self, request):
 		"""
-		get real schema, host, port, prepath
-		and save it to self._{attr}
+		get real schema, host, port, prepath for THIS request and keep it
+		request-scoped: request['ah_base'] (+ ContextVar for legacy call
+		sites that only hold `self`). Nothing is written to process-level
+		shared attributes / os.environ (BUG-HRS-074: concurrent requests
+		used to overwrite each other's self._preurl).
 
+		returns the base info dict: scheme/host/port/prepath/preurl
 		"""
-		self._scheme = request.scheme
+		base = _compute_request_base(request)
+		request['base_url'] = base['preurl']
+		request['ah_base'] = base
+		set_request_base(base)
+		return base
 
-		# 反代场景的 scheme 取值优先级：X-Forwarded-Proto（多值取首值）
-		#   > X-Forwarded-Scheme（历史/兼容）> request.scheme
-		# nginx 侧只发 X-Forwarded-Proto，故不得用它被 X-Forwarded-Scheme 覆盖（BUG-018 防复发）
-		for _hdr in ('X-Forwarded-Proto', 'X-Forwarded-Scheme'):
-			_val = request.headers.get(_hdr)
-			if _val:
-				self._scheme = _val.split(',')[0].strip() or self._scheme
-				break
-		k = request.host.split(':')
-		host = k[0]
-		port = 80
-		if len(k) == 2:
-			port = int(k[1])
-		elif self._scheme.lower() == 'https':
-			port = 443
-	
-		self._host = request.headers.get('X-Forwarded-Host', host)
-		self._port = int(request.headers.get('X-Forwarded-Port', port))
-		self._prepath = request.headers.get('X-Forwarded-Prepath', '')
-		if self._prepath != '':
-			self._prepath = '/' + self._prepath
+	# ---- 兼容旧调用点的只读视图（BUG-HRS-074 前是跨请求共享的实例属性）----
+	# 值取自当前 asyncio task 的 ContextVar（parse_request 写入，按 task 隔离）
+	@property
+	def _scheme(self):
+		return (get_request_base() or _EMPTY_BASE)['scheme']
 
-		portp = f':{self._port}'
-		if self._port in [ 80, 443 ]:
-			portp = ''
-		self._preurl = f'{self._scheme}://{self._host}{portp}{self._prepath}'
-		request['base_url'] = self._preurl
-		# 记录最近一次请求的 base URL，供无 request 上下文的代码兜底使用
-		# 多域名部署时应通过 BASEURL 环境变量显式指定主域名
-		os.environ['_LAST_BASEURL'] = self._preurl
-		# print(f'{request.path=}, {self._preurl=}')
+	@property
+	def _host(self):
+		return (get_request_base() or _EMPTY_BASE)['host']
+
+	@property
+	def _port(self):
+		return (get_request_base() or _EMPTY_BASE)['port']
+
+	@property
+	def _prepath(self):
+		return (get_request_base() or _EMPTY_BASE)['prepath']
+
+	@property
+	def _preurl(self):
+		return (get_request_base() or _EMPTY_BASE)['preurl']
+
+	def _base_for(self, request=None):
+		"""取本请求 base 信息：request 自带的优先（跨 task 也正确），
+		其次当前 task 的 ContextVar；都没有时按 request 现算。
+		绝不读进程级共享态。"""
+		if request is not None:
+			try:
+				base = request['ah_base']
+			except (KeyError, TypeError, IndexError):
+				base = None
+			if base:
+				return base
+		base = get_request_base()
+		if base:
+			return base
+		if request is not None:
+			return _compute_request_base(request)
+		return _EMPTY_BASE
 
 
 	async def _handle(self,request:Request) -> StreamResponse:
@@ -509,6 +564,7 @@ class ProcessorResource(StaticResource,Url2File):
 		return url
 
 	def entireUrl(self, request, url):
+		base = self._base_for(request)['preurl']
 		url = '/'.join(url.split('\\/'))
 		ret_url = ''
 		if url.startswith('http://') or \
@@ -517,28 +573,28 @@ class ProcessorResource(StaticResource,Url2File):
 					url.startswith('wss://'):
 			ret_url = url
 		elif url.startswith('/'):
-			u =  f'{self._preurl}{url}'
-			# print(f'entireUrl(), {u=}, {url=}, {self._preurl=}')
+			u =  f'{base}{url}'
 			ret_url = u
 		else:
 			path = request.path
 			p = self.relatedurl(path,url)
-			u = f'{self._preurl}{p}'
+			u = f'{base}{p}'
 			ret_url = u
 		return self.urlWebsocketify(ret_url)
 
-	def url2path(self, url):
-		if url.startswith(self._preurl):
-			return url[len(self._preurl):]
+	def url2path(self, url, request=None):
+		base = self._base_for(request)['preurl']
+		if base and url.startswith(base):
+			return url[len(base):]
 		return url
 
 	async def path_call(self, request, path, params={}):
 		url = self.entireUrl(request, path)
 		debug(f'{path=}, after entireUrl(), {url=}')
-		path = self.url2path(url)
+		path = self.url2path(url, request)
 		fpath = self.url2file(path)
 		processor = self.url2processor(request, path, fpath)
-		debug(f'path_call(), {path=}, {url=}, {fpath=}, {processor=}, {self._prepath}')
+		debug(f'path_call(), {path=}, {url=}, {fpath=}, {processor=}, {self._base_for(request)["prepath"]}')
 		params['path'] = path
 		params['fpath'] = fpath
 		return await processor.be_call(request, params=params)
