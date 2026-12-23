@@ -16,6 +16,7 @@ from appPublic.log import info, debug, warning, error, critical, exception
 from .utils import unicode_escape
 from .serverenv import ServerEnv
 from .filetest import current_fileno
+from .html_lang import get_html_lang
 
 class ObjectCache:
 	def __init__(self):
@@ -77,6 +78,10 @@ class BaseProcessor:
 		self.run_ns.update(self.resource.y_env)
 		self.run_ns['request'] = request
 		self.run_ns['app'] = request.app
+		# html 根元素 lang（BUG-FOMS-479）：逐请求按 cookie > query > 配置默认 解析，
+		# 供 bricks/header.tmpl 的 <html lang="{{ html_lang|default('zh') }}"> 使用；
+		# 必须逐请求计算，不能写进 ServerEnv 全局（多用户并发会互踩）
+		self.run_ns['html_lang'] = get_html_lang(request)
 		kw = await self.run_ns['request2ns']()
 		self.run_ns['params_kw'] = kw
 		self.run_ns['params_kw'].update(params)
